@@ -1,10 +1,14 @@
 const { randomUUID } = require("node:crypto");
 const {
+  advanceStation,
+  claimAdvance,
   findCandidates,
   getSchedule,
+  getSql,
+  getStationState,
+  releaseAdvance,
   sendError,
-  sendJson,
-  supabaseRequest
+  sendJson
 } = require("../lib/server");
 
 function parseBody(body) {
@@ -43,10 +47,11 @@ module.exports = async function handler(req, res) {
   }
 
   let claimToken = null;
+  let sql;
   try {
-    const rows = await supabaseRequest("station_state?id=eq.main&select=*&limit=1");
-    if (!rows.length) return sendJson(res, 404, { error: "Station state is not initialized." });
-    const current = rows[0];
+    sql = getSql();
+    const current = await getStationState(sql);
+    if (!current) return sendJson(res, 404, { error: "Station state is not initialized." });
     if (!matchesExpected(current, trackId, startedAt)) {
       return sendJson(res, 200, current);
     }
@@ -57,15 +62,7 @@ module.exports = async function handler(req, res) {
     }
 
     claimToken = randomUUID();
-    const claimResponse = await supabaseRequest("rpc/claim_station_advance", {
-      method: "POST",
-      body: {
-        p_expected_track_id: trackId,
-        p_expected_started_at: startedAt,
-        p_claim_token: claimToken
-      }
-    });
-    const claim = Array.isArray(claimResponse) ? claimResponse[0] : claimResponse;
+    const claim = await claimAdvance(sql, trackId, startedAt, claimToken);
     if (!claim?.claimed) {
       claimToken = null;
       return sendJson(res, 200, claim?.state || current);
@@ -76,29 +73,14 @@ module.exports = async function handler(req, res) {
       schedule_key: schedule.key
     }));
     if (!candidates.length) {
-      await supabaseRequest("rpc/release_station_advance", {
-        method: "POST",
-        body: { p_claim_token: claimToken }
-      });
+      await releaseAdvance(sql, claimToken);
       claimToken = null;
       return sendJson(res, 503, { error: "No eligible Public Domain or CC0 recording was found." });
     }
 
-    const result = await supabaseRequest("rpc/advance_station", {
-      method: "POST",
-      body: {
-        p_candidates: candidates,
-        p_expected_track_id: trackId,
-        p_expected_started_at: startedAt,
-        p_claim_token: claimToken
-      }
-    });
-    await supabaseRequest("rpc/release_station_advance", {
-      method: "POST",
-      body: { p_claim_token: claimToken }
-    });
+    const updated = await advanceStation(sql, candidates, trackId, startedAt, claimToken);
+    await releaseAdvance(sql, claimToken);
     claimToken = null;
-    const updated = Array.isArray(result) ? result[0] : result;
     if (!updated?.track_id) {
       return sendJson(res, 503, { error: "No eligible recording could be advanced." });
     }
@@ -109,15 +91,12 @@ module.exports = async function handler(req, res) {
   } catch (error) {
     if (claimToken) {
       try {
-        await supabaseRequest("rpc/release_station_advance", {
-          method: "POST",
-          body: { p_claim_token: claimToken }
-        });
+        await releaseAdvance(sql, claimToken);
       } catch (releaseError) {
         console.error("Could not release station advance claim:", releaseError);
       }
     }
-    if (error.message?.includes("Wikimedia Commons search failed")) {
+    if (error.message?.includes("Internet Archive request failed")) {
       return sendJson(res, 502, { error: error.message });
     }
     return sendError(res, error);

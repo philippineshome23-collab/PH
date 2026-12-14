@@ -6,7 +6,6 @@ decks.forEach((deck) => {
 });
 
 const CROSSFADE_MS = 8_000;
-let supabase;
 let stationState = null;
 let currentTrackKey = null;
 let activeDeck = 0;
@@ -17,7 +16,8 @@ let advanceRequestedKey = null;
 let lastAdvanceAttemptAt = 0;
 let advanceInFlight = null;
 let fadeFrame = null;
-let realtimePollTimer = null;
+let statePollTimer = null;
+let scheduleTimer = null;
 
 function localSchedule() {
   const parts = new Intl.DateTimeFormat("en-US", {
@@ -271,51 +271,42 @@ function checkSchedule() {
   }
 }
 
-function stopRealtimeFallback() {
-  if (realtimePollTimer !== null) {
-    window.clearInterval(realtimePollTimer);
-    realtimePollTimer = null;
+function stopStatePolling() {
+  if (statePollTimer !== null) {
+    window.clearInterval(statePollTimer);
+    statePollTimer = null;
   }
 }
 
-function startRealtimeFallback() {
-  if (realtimePollTimer !== null) return;
-  console.warn("Using periodic station-state checks while Supabase Realtime reconnects.");
-  realtimePollTimer = window.setInterval(async () => {
+function startStatePolling() {
+  if (statePollTimer !== null) return;
+  statePollTimer = window.setInterval(async () => {
     try {
-      await receiveState(await fetchState());
+      const state = await fetchState();
+      if (
+        trackKey(state) !== trackKey(stationState) ||
+        state.is_on_air !== stationState?.is_on_air ||
+        state.current_schedule !== stationState?.current_schedule
+      ) {
+        const schedule = localSchedule();
+        if (listenerOptedIn && schedule.onAir && state.schedule_key !== schedule.key) {
+          stationState = state;
+          await requestNext(state);
+        } else {
+          await receiveState(state);
+        }
+      }
     } catch (error) {
       console.warn("Could not refresh station state.", error);
     }
-  }, 10_000);
+  }, 5_000);
 }
 
 async function initialize() {
   try {
-    const configResponse = await fetch("/api/config", { cache: "no-store" });
-    const config = await configResponse.json();
-    if (!configResponse.ok) throw new Error(config.error || "Supabase is not configured.");
-
-    const { createClient } = await import("https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm");
-    supabase = createClient(config.url, config.anonKey);
-
     stationState = await fetchState();
-    supabase
-      .channel("ysfm-station")
-      .on("postgres_changes", {
-        event: "UPDATE",
-        schema: "public",
-        table: "station_state",
-        filter: "id=eq.main"
-      }, (payload) => {
-        receiveState(payload.new).catch(reportError);
-      })
-      .subscribe((status) => {
-        if (status === "SUBSCRIBED") stopRealtimeFallback();
-        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") startRealtimeFallback();
-      });
-
-    window.setInterval(checkSchedule, 30_000);
+    startStatePolling();
+    scheduleTimer = window.setInterval(checkSchedule, 30_000);
   } catch (error) {
     console.error("107.1 YS FM initialization failed:", error);
     playButton.disabled = true;
@@ -324,7 +315,8 @@ async function initialize() {
 }
 
 window.addEventListener("pagehide", () => {
-  stopRealtimeFallback();
+  stopStatePolling();
+  if (scheduleTimer !== null) window.clearInterval(scheduleTimer);
   pauseAudio();
 });
 initialize();

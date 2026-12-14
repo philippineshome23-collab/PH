@@ -36,20 +36,6 @@ insert into public.station_advance_lock (id)
 values ('main')
 on conflict (id) do nothing;
 
-alter table public.station_state enable row level security;
-alter table public.track_history enable row level security;
-alter table public.station_advance_lock enable row level security;
-
-grant select on public.station_state to anon, authenticated, service_role;
-revoke all on public.track_history from anon, authenticated;
-revoke all on public.station_advance_lock from public, anon, authenticated;
-
-drop policy if exists "Public can read station state" on public.station_state;
-create policy "Public can read station state"
-  on public.station_state for select
-  to anon, authenticated
-  using (true);
-
 create or replace function public.claim_station_advance(
   p_expected_track_id text,
   p_expected_started_at timestamptz,
@@ -226,23 +212,6 @@ begin
 end;
 $$;
 
-revoke all on function public.claim_station_advance(text, timestamptz, uuid) from public, anon, authenticated;
-revoke all on function public.release_station_advance(uuid) from public, anon, authenticated;
-revoke all on function public.advance_station(jsonb, text, timestamptz, uuid) from public, anon, authenticated;
-grant execute on function public.claim_station_advance(text, timestamptz, uuid) to service_role;
-grant execute on function public.release_station_advance(uuid) to service_role;
-grant execute on function public.advance_station(jsonb, text, timestamptz, uuid) to service_role;
-
-do $$
-begin
-  if not exists (
-    select 1
-    from pg_publication_tables
-    where pubname = 'supabase_realtime'
-      and schemaname = 'public'
-      and tablename = 'station_state'
-  ) then
-    alter publication supabase_realtime add table public.station_state;
-  end if;
-end;
-$$;
+revoke all on function public.claim_station_advance(text, timestamptz, uuid) from public;
+revoke all on function public.release_station_advance(uuid) from public;
+revoke all on function public.advance_station(jsonb, text, timestamptz, uuid) from public;
